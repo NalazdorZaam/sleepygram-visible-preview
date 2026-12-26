@@ -1,0 +1,118 @@
+diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp
+--- a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp
++++ b/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp
+@@ -13,6 +13,7 @@
+ #include "data/data_channel.h"
+ #include "data/data_drafts.h"
+ #include "data/data_folder.h"
++#include "data/data_history_messages.h"
+ #include "data/data_forum_topic.h"
+ #include "data/data_peer_values.h"
+ #include "data/data_saved_sublist.h"
+@@ -71,6 +72,60 @@
+ });
+ 
+ const auto kPsaBadgePrefix = "cloud_lng_badge_psa_";
++
++// Select only what to render. Never replace the actual last item on History.
++[[nodiscard]] HistoryItem *VisibleGroupPreview(
++		History *history,
++		HistoryItem *last) {
++	if (!history || !last || last->history().get() != history
++		|| history->isForum() || history->peer->isMonoforum()
++		|| (!history->peer->isChat() && !history->peer->isMegagroup())
++		|| !IsServerMsgId(last->id)
++		|| !FiltersController::filtered(last)) {
++		return last;
++	}
++
++	const auto lookup = [&](MsgId id) -> HistoryItem* {
++		const auto item = history->owner().message(history->peer->id, id);
++		return (item
++			&& item->history().get() == history
++			&& item->isRegular()
++			&& !item->isEmpty()
++			&& !item->isDeleted()
++			&& !item->isSponsored()
++			&& !item->isEphemeral()
++			&& !item->isBurnt()
++			&& !FiltersController::filtered(item))
++			? item
++			: nullptr;
++	};
++
++	// Use the local, ordered history slice. No history requests from paint().
++	constexpr auto kLookBack = 64;
++	const auto slice = history->messages().snapshot({ last->id, kLookBack, 0 });
++	const auto &ids = slice.messageIds;
++	for (auto i = ids.end(); i != ids.begin();) {
++		const auto id = *--i;
++		if (id < last->id && IsServerMsgId(id)) {
++			if (const auto item = lookup(id)) {
++				return item;
++			}
++		}
++	}
++
++	// Recent dialog updates may exist in the session before the history
++	// slice is loaded. Only supergroups have a per-chat ID sequence.
++	if (history->peer->isMegagroup() && ids.size() <= 1) {
++		auto id = last->id;
++		for (auto n = 0; n != kLookBack && id > 1; ++n) {
++			--id;
++			if (const auto item = lookup(id)) {
++				return item;
++			}
++		}
++	}
++	return nullptr;
++}
+ 
+ [[nodiscard]] bool ShowUserBotIcon(not_null<UserData*> user) {
+ 	return user->isBot()
+@@ -1251,9 +1306,27 @@
+ 			const auto monoforum = (peer && context.st->topicsHeight)
+ 				? peer->monoforum()
+ 				: nullptr;
+-			if (!view->prepared(item, forum, monoforum)) {
++			const auto previewItem = VisibleGroupPreview(history, item);
++			if (!previewItem) {
++				// Locked chats, drafts and typing indicators take precedence.
++				view->resetLastPaintGeometry();
++				if (!item) {
++					return;
++				}
++				p.setFont(st::dialogsTextFont);
++				p.setPen(color);
++				p.drawTextLeft(
++					nameleft,
++					texttop,
++					availableWidth,
++					st::dialogsTextFont->elided(
++						u"Сообщение скрыто"_q,
++						availableWidth));
++				return;
++			}
++			if (!view->prepared(previewItem, forum, monoforum)) {
+ 				view->prepare(
+-					item,
++					previewItem,
+ 					forum,
+ 					monoforum,
+ 					[=] { entry->updateChatListEntry(); },
+diff --git a/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp b/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
+--- a/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
+@@ -5303,6 +5303,12 @@
+ }
+ 
+ void InnerWidget::itemRemoved(not_null<const HistoryItem*> item) {
++	const auto history = item->history();
++	if (history->chatListMessage() != item.get()
++		&& history->lastItemDialogsView().dependsOn(item)) {
++		history->lastItemDialogsView().itemInvalidated(item);
++		refreshDialogRow({ history, FullMsgId() });
++	}
+ 	const auto selectionRemoved = _selectedSearchMessages.erase(item->fullId()) > 0;
+ 	if (selectionRemoved) {
+ 		_selectedSearchMessageChanges.fire_copy(selectedSearchMessageIds());

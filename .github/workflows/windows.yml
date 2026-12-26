@@ -1,0 +1,172 @@
+name: Windows x64 preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: preview-windows
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 355
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      SDK: 10.0.26100.0
+      WINDOWS_SDK_VERSION: 10.0.26100.0
+      CI_QT_VERSION: 6.11.2
+      SOURCE_SHA: c99595824c1d2fa5e16efe43b128974295e3b14d
+    steps:
+      - name: Check out build recipe
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: recipe
+
+      - name: Select build volume
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          $c = [IO.DriveInfo]::new('C:\')
+          $d = [IO.DriveInfo]::new('D:\')
+          $root = Join-Path $env:USERPROFILE 'TBuild'
+          $volume = 'C'
+          if ($d.IsReady -and $d.DriveType -eq 'Fixed' -and $d.AvailableFreeSpace -ge 20GB -and $d.AvailableFreeSpace -ge ($c.AvailableFreeSpace + 10GB)) {
+            $root = 'D:\TBuild'
+            $volume = 'D'
+          }
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name,Free
+          if (Test-Path -LiteralPath $root) { throw 'Build root in use' }
+          New-Item -ItemType Directory -Force -Path "$root\Libraries" | Out-Null
+          New-Item -ItemType Junction -Path "$env:GITHUB_WORKSPACE\TBuild" -Target $root | Out-Null
+          "VOLUME=$volume" >> $env:GITHUB_ENV
+          "REPO_PATH=$env:GITHUB_WORKSPACE\TBuild\tdesktop" >> $env:GITHUB_ENV
+
+      - name: Check out SleepyGram 7.5.2
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: slpkbt/SleepyGram
+          ref: ${{ env.SOURCE_SHA }}
+          path: TBuild/tdesktop
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check source and apply patches
+        working-directory: TBuild/tdesktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Unexpected revision' }
+          $recipe = Join-Path $env:GITHUB_WORKSPACE 'recipe'
+          git apply --check --whitespace=error "$recipe\preview.patch" "$recipe\build-dependency.patch"
+          git apply --whitespace=error "$recipe\preview.patch" "$recipe\build-dependency.patch"
+          git diff --check
+          git diff --stat
+          python Telegram/build/sync_ayu_submodules.py
+
+      - name: Activate the installed Windows SDK and MSVC
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: '14.44'
+
+      - name: Restore dependencies
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        id: deps
+        with:
+          path: |
+            TBuild\ThirdParty
+            TBuild\Libraries\win64
+          key: build3-${{ env.SOURCE_SHA }}-${{ env.VOLUME }}-${{ hashFiles('recipe/build-dependency.patch') }}
+
+      - name: Prepare NuGet
+        run: |
+          nuget sources Disable -Name 'Microsoft Visual Studio Offline Packages'
+          nuget sources Update -Name nuget.org -Source https://api.nuget.org/v3/index.json
+          if ($LASTEXITCODE) { nuget sources Add -Name nuget.org -Source https://api.nuget.org/v3/index.json }
+          if ($LASTEXITCODE) { throw 'NuGet source configuration failed' }
+          nuget sources Enable -Name nuget.org
+
+      - name: Build libraries
+        shell: cmd
+        env:
+          GYP_MSVS_OVERRIDE_PATH: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\
+          GYP_MSVS_VERSION: 2022
+        run: '%REPO_PATH%\Telegram\build\prepare\win.bat silent'
+
+      - name: Prune Qt build sources
+        run: |
+          python "$env:REPO_PATH\.github\ci\prune_windows_qt_sources.py" --libraries "$env:GITHUB_WORKSPACE\TBuild\Libraries\win64" --qt-version "$env:CI_QT_VERSION"
+
+      - name: Cache dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            TBuild\ThirdParty
+            TBuild\Libraries\win64
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Configure Windows client
+        working-directory: TBuild/tdesktop
+        env:
+          QT: ${{ env.CI_QT_VERSION }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cl = (Get-Command cl.exe -CommandType Application).Source
+          if ($cl -notlike '*\Hostx64\x64\cl.exe') { throw 'Unexpected compiler' }
+          # Use the public build defaults in the pinned upstream source.
+          $doc = Get-Content -LiteralPath docs/building-win.md -Raw
+          if ($doc -notmatch 'TDESKTOP_API_ID=(\d+) -D TDESKTOP_API_HASH=([0-9a-f]{32})') { throw 'Missing upstream configuration' }
+          $options = @(
+            '-S', '.', '-B', 'out', '-G', 'Ninja Multi-Config',
+            '-DCMAKE_CONFIGURATION_TYPES=Release',
+            "-DCMAKE_C_COMPILER=$cl", "-DCMAKE_CXX_COMPILER=$cl",
+            "-DTDESKTOP_API_ID=$($Matches[1])", "-DTDESKTOP_API_HASH=$($Matches[2])",
+            '-DDESKTOP_APP_DISABLE_AUTOUPDATE=ON',
+            '-DSLEEPYGRAM_ENABLE_RELEASE_UPDATE=OFF',
+            '-DDESKTOP_APP_DISABLE_CRASH_REPORTS=ON',
+            '-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT='
+          )
+          cmake @options
+
+      - name: Compile the patched client
+        working-directory: TBuild/tdesktop
+        run: |
+          cmake --build out --config Release --parallel 2 --target Telegram
+
+      - name: Check startup and package the client
+        working-directory: TBuild/tdesktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $out = Join-Path $env:REPO_PATH 'out\Release'
+          $package = Join-Path $env:RUNNER_TEMP 'preview'
+          New-Item -ItemType Directory -Path $package | Out-Null
+          foreach ($name in @('SleepyGram.exe','SleepyGramRemovalHelper.exe')) {
+            if ((dumpbin.exe /headers "$out\$name" | Out-String) -notmatch '8664 machine \(x64\)') { throw "Unexpected executable type for $name" }
+            Copy-Item -LiteralPath "$out\$name" -Destination $package
+          }
+          Copy-Item -LiteralPath 'Telegram\SourceFiles\ayu\libs\sqlite\LICENSE-SQLCipher.txt' -Destination $package
+          $module = 'modules\x64\d3d\d3dcompiler_47.dll'
+          if (Test-Path -LiteralPath "$out\$module") {
+            New-Item -ItemType Directory -Force -Path "$package\modules\x64\d3d" | Out-Null
+            Copy-Item -LiteralPath "$out\$module" -Destination "$package\$module"
+          }
+          python .github/ci/smoke.py --platform windows-x64 --directory $package --qpa-platform windows --require-startup
+          $hash = (Get-FileHash -LiteralPath "$package\SleepyGram.exe").Hash
+          "SleepyGram.exe SHA256 $hash" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Upload short-lived Windows artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: preview-x64
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}\preview\SleepyGram.exe
+            ${{ runner.temp }}\preview\SleepyGramRemovalHelper.exe
+            ${{ runner.temp }}\preview\LICENSE-SQLCipher.txt
+            ${{ runner.temp }}\preview\modules\x64\d3d\d3dcompiler_47.dll
+

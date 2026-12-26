@@ -1,0 +1,60 @@
+diff --git a/Telegram/build/docker/centos_env/wallet-engine-serde.patch b/Telegram/build/docker/centos_env/wallet-engine-serde.patch
+new file mode 100644
+index 0000000000000..2aad4bea7dcd3
+--- /dev/null
++++ b/Telegram/build/docker/centos_env/wallet-engine-serde.patch
+@@ -0,0 +1,14 @@
++# Temporary: remove when the pinned wallet-engine uses non-yanked Serde.
++# https://github.com/serde-rs/serde/issues/3088
++diff --git a/Cargo.toml b/Cargo.toml
++--- a/Cargo.toml
+++++ b/Cargo.toml
++@@ -53,7 +53,7 @@
++ hmac = "=0.12.1"
++ num-bigint = "=0.4.8"
++ pbkdf2 = "=0.12.2"
++-serde = { version = "=1.0.229", features = ["derive"] }
+++serde = { version = "=1.0.230", features = ["derive"] }
++ serde_json = "=1.0.151"
++ sha2 = "=0.10.9"
++ thiserror = "=2.0.17"
+diff --git a/Telegram/build/prepare/prepare.py b/Telegram/build/prepare/prepare.py
+index 5baa402a758b5..4e172e502af6d 100644
+--- a/Telegram/build/prepare/prepare.py
++++ b/Telegram/build/prepare/prepare.py
+@@ -2131,9 +2131,14 @@ def runStages():
+     git checkout """ + tlottieRevision + """
+ """)
+ 
++walletEngineSerdePatch = os.path.join(
++    os.path.dirname(scriptPath), 'docker', 'centos_env', 'wallet-engine-serde.patch',
++)
++modifiedEnv['WALLET_ENGINE_SERDE_PATCH'] = walletEngineSerdePatch
+ stage('wallet-engine', """
+ version: 2
+ depends:patches/wallet-engine.patch
++depends:""" + glob.escape(walletEngineSerdePatch) + """
+ win:
+     SET "GIT_LFS_SKIP_SMUDGE=1"
+ mac:
+@@ -2143,6 +2148,7 @@ def runStages():
+     cd wallet-engine
+     git checkout """ + walletEngineRevision + """
+     git apply ../patches/wallet-engine.patch
++    git apply "$WALLET_ENGINE_SERDE_PATCH"
+ """)
+ 
+ # Every Rust library is built into one archive. A Rust staticlib carries its
+@@ -2159,10 +2165,11 @@ def runStages():
+ # of them is repinned and a warm cache would keep the previous binding. The
+ # revisions ride in the version for that, and the counter in front of them
+ # flushes a cache whose generated source the CI prune had already deleted.
+-# The wallet-engine patch rewrites those sources, so it is a dependency here.
++# The wallet-engine patches rewrite those sources, so they are dependencies here.
+ stage('tdesktop_rust', """
+ version: 2.""" + tlottieRevision + '.' + walletEngineRevision + """
+ depends:patches/wallet-engine.patch
++depends:""" + glob.escape(walletEngineSerdePatch) + """
+ win:
+     SET "RUSTUP_HOME=%THIRDPARTY_DIR%\\rust\\rustup"
+     SET "CARGO_HOME=%THIRDPARTY_DIR%\\rust\\cargo"
