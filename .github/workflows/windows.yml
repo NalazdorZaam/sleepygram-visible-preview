@@ -64,6 +64,9 @@ jobs:
           $recipe = Join-Path $env:GITHUB_WORKSPACE 'recipe'
           git apply --check --whitespace=error "$recipe\preview.patch" "$recipe\build-dependency.patch"
           git apply --whitespace=error "$recipe\preview.patch" "$recipe\build-dependency.patch"
+          $serde = Join-Path $env:REPO_PATH 'Telegram\build\docker\centos_env\wallet-engine-serde.patch'
+          [IO.File]::WriteAllText($serde, [IO.File]::ReadAllText($serde).Replace([string][char]13, ''), [Text.UTF8Encoding]::new($false))
+          if ((git hash-object --no-filters $serde) -ne '2aad4bea7dcd3dc9e14fe4ff5301bd16cf483459') { throw 'Unexpected dependency patch bytes' }
           git diff --check
           git diff --stat
           python Telegram/build/sync_ayu_submodules.py
@@ -84,6 +87,8 @@ jobs:
             TBuild\Libraries\win64
           key: build3-${{ env.SOURCE_SHA }}-${{ env.VOLUME }}-${{ hashFiles('recipe/build-dependency.patch') }}
 
+          restore-keys: build3-${{ env.SOURCE_SHA }}-${{ env.VOLUME }}-${{ hashFiles('recipe/build-dependency.patch') }}-partial
+
       - name: Prepare NuGet
         run: |
           nuget sources Disable -Name 'Microsoft Visual Studio Offline Packages'
@@ -93,6 +98,7 @@ jobs:
           nuget sources Enable -Name nuget.org
 
       - name: Build libraries
+        id: libraries
         shell: cmd
         env:
           GYP_MSVS_OVERRIDE_PATH: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\
@@ -100,17 +106,19 @@ jobs:
         run: '%REPO_PATH%\Telegram\build\prepare\win.bat silent'
 
       - name: Prune Qt build sources
+        if: ${{ !cancelled() && (steps.libraries.outcome == 'failure' || steps.libraries.outcome == 'success') }}
+        continue-on-error: true
         run: |
           python "$env:REPO_PATH\.github\ci\prune_windows_qt_sources.py" --libraries "$env:GITHUB_WORKSPACE\TBuild\Libraries\win64" --qt-version "$env:CI_QT_VERSION"
 
       - name: Cache dependencies
-        if: steps.deps.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && steps.deps.outputs.cache-hit != 'true' && (steps.libraries.outcome == 'failure' || steps.libraries.outcome == 'success') }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             TBuild\ThirdParty
             TBuild\Libraries\win64
-          key: ${{ steps.deps.outputs.cache-primary-key }}
+          key: ${{ steps.deps.outputs.cache-primary-key }}${{ steps.libraries.outcome != 'success' && '-partial' || '' }}
 
       - name: Configure Windows client
         working-directory: ${{ env.REPO_PATH }}
