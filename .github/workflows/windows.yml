@@ -19,6 +19,11 @@ jobs:
       CI_QT_VERSION: 6.11.2
       SOURCE_SHA: c99595824c1d2fa5e16efe43b128974295e3b14d
     steps:
+      - name: Preserve patch line endings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
       - name: Check out build recipe
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -27,8 +32,6 @@ jobs:
 
       - name: Select build volume
         run: |
-          git config --global core.autocrlf false
-          git config --global core.longpaths true
           $c = [IO.DriveInfo]::new('C:\')
           $d = [IO.DriveInfo]::new('D:\')
           $root = Join-Path $env:USERPROFILE 'TBuild'
@@ -42,7 +45,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$root\Libraries" | Out-Null
           New-Item -ItemType Junction -Path "$env:GITHUB_WORKSPACE\TBuild" -Target $root | Out-Null
           "VOLUME=$volume" >> $env:GITHUB_ENV
-          "REPO_PATH=$env:GITHUB_WORKSPACE\TBuild\tdesktop" >> $env:GITHUB_ENV
+          "REPO_PATH=$root\tdesktop" >> $env:GITHUB_ENV
 
       - name: Check out SleepyGram 7.5.2
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -54,7 +57,7 @@ jobs:
           persist-credentials: false
 
       - name: Check source and apply patches
-        working-directory: TBuild/tdesktop
+        working-directory: ${{ env.REPO_PATH }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           if ((git rev-parse HEAD) -ne $env:SOURCE_SHA) { throw 'Unexpected revision' }
@@ -110,7 +113,7 @@ jobs:
           key: ${{ steps.deps.outputs.cache-primary-key }}
 
       - name: Configure Windows client
-        working-directory: TBuild/tdesktop
+        working-directory: ${{ env.REPO_PATH }}
         env:
           QT: ${{ env.CI_QT_VERSION }}
         run: |
@@ -133,12 +136,12 @@ jobs:
           cmake @options
 
       - name: Compile the patched client
-        working-directory: TBuild/tdesktop
+        working-directory: ${{ env.REPO_PATH }}
         run: |
           cmake --build out --config Release --parallel 2 --target Telegram
 
       - name: Check startup and package the client
-        working-directory: TBuild/tdesktop
+        working-directory: ${{ env.REPO_PATH }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $out = Join-Path $env:REPO_PATH 'out\Release'
