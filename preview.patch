@@ -1,3 +1,106 @@
+diff --git a/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp b/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp
+--- a/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp
++++ b/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp
+@@ -87,6 +87,62 @@
+ 	return std::nullopt;
+ }
+ 
++namespace {
++
++enum class ReplyVisibility { Visible, Pending, Hidden };
++
++[[nodiscard]] ReplyVisibility ShadowReplyVisibility(
++		not_null<HistoryItem*> item) {
++	const auto reply = item->Get<HistoryMessageReply>();
++	if (!reply || item->out() || !item->isRegular() || item->isService()) {
++		return ReplyVisibility::Visible;
++	}
++	const auto &settings = AyuSettings::getInstance();
++	if (!settings.filtersEnabled() || settings.shadowBanIds().empty()) {
++		return ReplyVisibility::Visible;
++	}
++	const auto history = item->history();
++	const auto peer = history->peer;
++	const auto target = item->replyToFullId();
++	if ((!peer->isChat() && !peer->isMegagroup())
++		|| target.peer != peer->id
++		|| !IsServerMsgId(target.msg)
++		|| target.msg == item->id
++		|| (history->isForum()
++			&& reply->topicPost()
++			&& target.msg == item->topicRootId()
++			&& !reply->manualQuote())) {
++		return ReplyVisibility::Visible;
++	}
++
++	// WHY: isEmpty() includes hidden messages and drops resolvedMessage.
++	// Check only the original sender, never the parent's filter status.
++	if (const auto parent = history->owner().message(target)) {
++		const auto author = parent->from();
++		return (parent->history() == history
++			&& author->isUser()
++			&& settings.isShadowBanned(getDialogIdFromPeer(author)))
++			? ReplyVisibility::Hidden
++			: ReplyVisibility::Visible;
++	}
++	const auto sender = reply->fields().externalSenderId;
++	if (sender && peerIsUser(sender)) {
++		return settings.isShadowBanned(peerToUser(sender).bare)
++			? ReplyVisibility::Hidden
++			: ReplyVisibility::Visible;
++	}
++	return reply->unavailable()
++		? ReplyVisibility::Visible
++		: ReplyVisibility::Pending;
++}
++
++} // namespace
++
++bool pendingShadowReply(not_null<HistoryItem*> item) {
++	return !showingFilteredMessages.contains(item->history()->peer->id.value)
++		&& ShadowReplyVisibility(item) == ReplyVisibility::Pending;
++}
++
+ std::optional<HiddenReason> localBanReason(not_null<HistoryItem*> item) {
+ 	const auto &settings = AyuSettings::getInstance();
+ 	const auto shadowBanned = [&](PeerData *peer) {
+@@ -108,6 +164,9 @@
+ 			return HiddenReason{ .kind = HiddenReason::Kind::LocalBlock };
+ 		}
+ 	}
++	if (ShadowReplyVisibility(item) == ReplyVisibility::Hidden) {
++		return HiddenReason{ .kind = HiddenReason::Kind::ShadowBan };
++	}
+ 	if (const auto forwarded = item->Get<HistoryMessageForwarded>()) {
+ 		if (const auto peer = forwarded->originalSender) {
+ 			if (shadowBanned(peer)) {
+diff --git a/Telegram/SourceFiles/ayu/features/filters/filters_controller.h b/Telegram/SourceFiles/ayu/features/filters/filters_controller.h
+--- a/Telegram/SourceFiles/ayu/features/filters/filters_controller.h
++++ b/Telegram/SourceFiles/ayu/features/filters/filters_controller.h
+@@ -20,6 +20,7 @@
+ bool isBlocked(not_null<HistoryItem*> item);
+ bool isBlocked(not_null<PeerData*> peer);
+ bool filtered(not_null<HistoryItem*> historyItem);
++[[nodiscard]] bool pendingShadowReply(not_null<HistoryItem*> item);
+ struct HiddenReason {
+ 	enum class Kind {
+ 		LocalBlock,
+diff --git a/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp b/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
+--- a/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
++++ b/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
+@@ -5303,6 +5303,12 @@
+ }
+ 
+ void InnerWidget::itemRemoved(not_null<const HistoryItem*> item) {
++	const auto history = item->history();
++	if (history->chatListMessage() != item.get()
++		&& history->lastItemDialogsView().dependsOn(item)) {
++		history->lastItemDialogsView().itemInvalidated(item);
++		refreshDialogRow({ history, FullMsgId() });
++	}
+ 	const auto selectionRemoved = _selectedSearchMessages.erase(item->fullId()) > 0;
+ 	if (selectionRemoved) {
+ 		_selectedSearchMessageChanges.fire_copy(selectedSearchMessageIds());
 diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp
 --- a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp
 +++ b/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp
@@ -9,7 +112,7 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
  #include "data/data_forum_topic.h"
  #include "data/data_peer_values.h"
  #include "data/data_saved_sublist.h"
-@@ -71,6 +72,60 @@
+@@ -71,6 +72,62 @@
  });
  
  const auto kPsaBadgePrefix = "cloud_lng_badge_psa_";
@@ -22,7 +125,8 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
 +		|| history->isForum() || history->peer->isMonoforum()
 +		|| (!history->peer->isChat() && !history->peer->isMegagroup())
 +		|| !IsServerMsgId(last->id)
-+		|| !FiltersController::filtered(last)) {
++		|| (!FiltersController::filtered(last)
++			&& !FiltersController::pendingShadowReply(last))) {
 +		return last;
 +	}
 +
@@ -36,7 +140,8 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
 +			&& !item->isSponsored()
 +			&& !item->isEphemeral()
 +			&& !item->isBurnt()
-+			&& !FiltersController::filtered(item))
++			&& !FiltersController::filtered(item)
++			&& !FiltersController::pendingShadowReply(item))
 +			? item
 +			: nullptr;
 +	};
@@ -70,7 +175,7 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
  
  [[nodiscard]] bool ShowUserBotIcon(not_null<UserData*> user) {
  	return user->isBot()
-@@ -1251,9 +1306,27 @@
+@@ -1251,9 +1308,27 @@
  			const auto monoforum = (peer && context.st->topicsHeight)
  				? peer->monoforum()
  				: nullptr;
@@ -100,19 +205,69 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
  					forum,
  					monoforum,
  					[=] { entry->updateChatListEntry(); },
-diff --git a/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp b/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
---- a/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
-+++ b/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
-@@ -5303,6 +5303,12 @@
+diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/history/history.cpp
+--- a/Telegram/SourceFiles/history/history.cpp
++++ b/Telegram/SourceFiles/history/history.cpp
+@@ -90,6 +90,7 @@
+ #include "ayu/ayu_settings.h"
+ #include "ayu/ayu_state.h"
+ #include "ayu/features/filters/filters_cache_controller.h"
++#include "ayu/features/filters/filters_controller.h"
+ 
+ 
+ namespace {
+@@ -3266,6 +3267,9 @@
+ 			return;
+ 		}
+ 		_chatListMessage = item;
++		if (FiltersController::pendingShadowReply(item)) {
++			item->resolveDependent();
++		}
+ 		setChatListTimeId(item->date());
+ 		resolveChatListMessageGroup();
+ 	} else if (!_chatListMessage || *_chatListMessage) {
+diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFiles/history/history_item.cpp
+--- a/Telegram/SourceFiles/history/history_item.cpp
++++ b/Telegram/SourceFiles/history/history_item.cpp
+@@ -1154,6 +1154,10 @@
+ 		const auto documentId = reply->replyToDocumentId;
+ 		const auto webpageId = reply->replyToWebPageId;
+ 		reply->updateData(this, true);
++		if (_history->chatListMessage() == this
++			&& !AyuSettings::getInstance().shadowBanIds().empty()) {
++			invalidateChatListEntry();
++		}
+ 		const auto mediaIdChanged = (documentId != reply->replyToDocumentId)
+ 			|| (webpageId != reply->replyToWebPageId);
+ 		if (mediaIdChanged && generateLocalEntitiesByReply()) {
+diff --git a/Telegram/SourceFiles/window/notifications_manager.cpp b/Telegram/SourceFiles/window/notifications_manager.cpp
+--- a/Telegram/SourceFiles/window/notifications_manager.cpp
++++ b/Telegram/SourceFiles/window/notifications_manager.cpp
+@@ -59,6 +59,7 @@
+ // AyuGram includes
+ #include "ayu/ayu_settings.h"
+ #include "ayu/features/chat_lock/chat_lock.h"
++#include "ayu/features/filters/filters_controller.h"
+ #include "ayu/features/notify_batch/notify_batch.h"
+ #include "ayu/utils/telegram_helpers.h"
+ 
+@@ -245,6 +246,9 @@
  }
  
- void InnerWidget::itemRemoved(not_null<const HistoryItem*> item) {
-+	const auto history = item->history();
-+	if (history->chatListMessage() != item.get()
-+		&& history->lastItemDialogsView().dependsOn(item)) {
-+		history->lastItemDialogsView().itemInvalidated(item);
-+		refreshDialogRow({ history, FullMsgId() });
+ [[nodiscard]] bool QuietForItem(not_null<HistoryItem*> item) {
++	if (item->replyToId() && isMessageHidden(item)) {
++		return true;
 +	}
- 	const auto selectionRemoved = _selectedSearchMessages.erase(item->fullId()) > 0;
- 	if (selectionRemoved) {
- 		_selectedSearchMessageChanges.fire_copy(selectedSearchMessageIds());
+ 	const auto history = item->history();
+ 	const auto session = &history->session();
+ 	const auto localNow = QDateTime::currentDateTime();
+@@ -674,6 +678,9 @@
+ 	if (isMessageHidden(item)) {
+ 		thread->popNotification(notification);
+ 		return;
++	}
++	if (FiltersController::pendingShadowReply(item)) {
++		item->resolveDependent();
+ 	}
+ 	const auto ready = (skip.value != SkipState::Unknown)
+ 		&& item->notificationReady();
