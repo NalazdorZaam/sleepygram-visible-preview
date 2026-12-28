@@ -175,12 +175,23 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
  
  [[nodiscard]] bool ShowUserBotIcon(not_null<UserData*> user) {
  	return user->isBot()
-@@ -1251,9 +1308,27 @@
+@@ -1163,8 +1220,10 @@
+ 		}
+ 		return nullptr;
+ 	}();
++	const auto previewItem = VisibleGroupPreview(history, item);
+ 	const auto displayDate = [&]() -> TimeId {
+-		const auto itemDate = item ? item->date() : TimeId(0);
++		const auto dateItem = previewItem ? previewItem : item;
++		const auto itemDate = dateItem ? dateItem->date() : TimeId(0);
+ 		const auto draftDate = cloudDraft ? cloudDraft->date : TimeId(0);
+ 		return std::max(itemDate, draftDate);
+ 	}();
+@@ -1251,9 +1310,26 @@
  			const auto monoforum = (peer && context.st->topicsHeight)
  				? peer->monoforum()
  				: nullptr;
 -			if (!view->prepared(item, forum, monoforum)) {
-+			const auto previewItem = VisibleGroupPreview(history, item);
 +			if (!previewItem) {
 +				// Locked chats, drafts and typing indicators take precedence.
 +				view->resetLastPaintGeometry();
@@ -208,15 +219,37 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
 diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/history/history.cpp
 --- a/Telegram/SourceFiles/history/history.cpp
 +++ b/Telegram/SourceFiles/history/history.cpp
-@@ -90,6 +90,7 @@
+@@ -90,6 +90,8 @@
  #include "ayu/ayu_settings.h"
  #include "ayu/ayu_state.h"
  #include "ayu/features/filters/filters_cache_controller.h"
 +#include "ayu/features/filters/filters_controller.h"
++#include "ayu/utils/telegram_helpers.h"
  
  
  namespace {
-@@ -3266,6 +3267,9 @@
+@@ -2777,7 +2779,19 @@
+ 
+ void History::addUnreadBar() {
+ 	if (!_unreadBarView && _firstUnreadView && unreadCount()) {
+-		_unreadBarView = _firstUnreadView;
++		// Move only the divider. Preserve the actual inbox boundary.
++		auto anchor = _firstUnreadView;
++		if (isMessageHidden(anchor->data())) {
++			do {
++				anchor = anchor->nextInBlocks();
++			} while (anchor && (!anchor->data()->isRegular()
++				|| anchor->data()->out()
++				|| isMessageHidden(anchor->data())));
++			if (!anchor) {
++				return;
++			}
++		}
++		_unreadBarView = anchor;
+ 		_unreadBarView->createUnreadBar(tr::lng_unread_bar_some());
+ 	}
+ }
+@@ -3266,6 +3280,9 @@
  			return;
  		}
  		_chatListMessage = item;
@@ -240,6 +273,107 @@ diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFile
  		const auto mediaIdChanged = (documentId != reply->replyToDocumentId)
  			|| (webpageId != reply->replyToWebPageId);
  		if (mediaIdChanged && generateLocalEntitiesByReply()) {
+diff --git a/Telegram/SourceFiles/history/view/history_view_chat_section.cpp b/Telegram/SourceFiles/history/view/history_view_chat_section.cpp
+--- a/Telegram/SourceFiles/history/view/history_view_chat_section.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_chat_section.cpp
+@@ -142,6 +142,7 @@
+ // AyuGram includes
+ #include "ayu/ayu_settings.h"
+ #include "ayu/features/message_shot/message_shot.h"
++#include "ayu/utils/telegram_helpers.h"
+ #include "base/unixtime.h"
+ 
+ 
+@@ -5557,6 +5558,10 @@
+ 			listMarkReadTill(item);
+ 			continue;
+ 		}
++		// Only the visual divider moves. All read handling above is unchanged.
++		if (isMessageHidden(item)) {
++			continue;
++		}
+ 		if (!readBoundaryLoaded && !_replies && !_sublist) {
+ 			return {};
+ 		}
+diff --git a/Telegram/SourceFiles/history/view/history_view_element.cpp b/Telegram/SourceFiles/history/view/history_view_element.cpp
+--- a/Telegram/SourceFiles/history/view/history_view_element.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_element.cpp
+@@ -2682,7 +2682,7 @@
+ }
+ 
+ bool Element::displayDate() const {
+-	return Has<DateBadge>();
++	return Has<DateBadge>() && !isMessageHidden(data());
+ }
+ 
+ bool Element::isInOneDayWithPrevious() const {
+@@ -2690,7 +2690,7 @@
+ }
+ 
+ bool Element::displayForumThreadBar() const {
+-	return Has<ForumThreadBar>();
++	return Has<ForumThreadBar>() && !isMessageHidden(data());
+ }
+ 
+ bool Element::isInOneBunchWithPrevious() const {
+diff --git a/Telegram/SourceFiles/history/view/history_view_message.cpp b/Telegram/SourceFiles/history/view/history_view_message.cpp
+--- a/Telegram/SourceFiles/history/view/history_view_message.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_message.cpp
+@@ -76,6 +76,7 @@
+ // AyuGram includes
+ #include "ayu/ayu_settings.h"
+ #include "ayu/features/filters/filters_controller.h"
++#include "ayu/utils/telegram_helpers.h"
+ #include "ayu/features/message_shot/message_shot.h"
+ #include "styles/style_ayu_icons.h"
+ 
+@@ -1801,6 +1802,11 @@
+ }
+ 
+ int Message::marginTop() const {
++	// A filtered row owns no vertical space, even with an unread bar.
++	// Keep normal grouped-media placeholders on their existing path.
++	if (isMessageHidden(data())) {
++		return 0;
++	}
+ 	auto result = 0;
+ 	if (!isHidden()) {
+ 		if (isAttachedToPrevious()) {
+@@ -1846,6 +1852,9 @@
+ }
+ 
+ void Message::draw(Painter &p, const PaintContext &context) const {
++	if (height() <= 0 || isMessageHidden(data())) {
++		return;
++	}
+ 	auto g = countGeometry();
+ 	if (g.width() < 1) {
+ 		return;
+diff --git a/Telegram/SourceFiles/history/view/history_view_service_message.cpp b/Telegram/SourceFiles/history/view/history_view_service_message.cpp
+--- a/Telegram/SourceFiles/history/view/history_view_service_message.cpp
++++ b/Telegram/SourceFiles/history/view/history_view_service_message.cpp
+@@ -683,6 +683,11 @@
+ }
+ 
+ int Service::marginTop() const {
++	// A filtered row owns no vertical space, even with an unread bar.
++	// Keep normal grouped-media placeholders on their existing path.
++	if (isMessageHidden(data())) {
++		return 0;
++	}
+ 	auto result = isHidden() ? 0 : st::msgServiceMargin.top();
+ 	result += displayedDateHeight();
+ 	if (const auto bar = Get<UnreadBar>()) {
+@@ -709,6 +714,9 @@
+ }
+ 
+ void Service::draw(Painter &p, const PaintContext &context) const {
++	if (height() <= 0 || isMessageHidden(data())) {
++		return;
++	}
+ 	auto g = countGeometry();
+ 	if (g.width() < 1) {
+ 		return;
 diff --git a/Telegram/SourceFiles/window/notifications_manager.cpp b/Telegram/SourceFiles/window/notifications_manager.cpp
 --- a/Telegram/SourceFiles/window/notifications_manager.cpp
 +++ b/Telegram/SourceFiles/window/notifications_manager.cpp
