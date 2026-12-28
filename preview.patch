@@ -9,7 +9,33 @@ diff --git a/Telegram/SourceFiles/api/api_who_reacted.cpp b/Telegram/SourceFiles
  #include "history/history.h"
  #include "data/stickers/data_custom_emoji.h"
  #include "data/data_peer.h"
-@@ -627,7 +628,8 @@
+@@ -19,6 +20,7 @@
+ #include "data/data_changes.h"
+ #include "data/data_session.h"
+ #include "data/data_media_types.h"
++#include "data/data_message_reactions.h"
+ #include "data/data_message_reaction_id.h"
+ #include "data/data_peer_values.h"
+ #include "lang/lang_keys.h"
+@@ -375,6 +377,8 @@
+ 		const auto context = PreparedContextAt(weak.get(), session);
+ 		auto &entry = context->cacheReacted(item, reaction);
+ 		if (!entry.requestId) {
++			const auto authorToken = session->data().reactions().reactionAuthorToken(item);
++			const auto messageId = item->fullId();
+ 			using Flag = MTPmessages_GetMessageReactionsList::Flag;
+ 			entry.requestId = session->api().request(
+ 				MTPmessages_GetMessageReactionsList(
+@@ -396,6 +400,8 @@
+ 					session->data().processUsers(data.vusers());
+ 					session->data().processChats(data.vchats());
+ 
++					session->data().reactions().learnReactionAuthors(
++						messageId, authorToken, data, reaction, true);
+ 					auto parsed = PeersWithReactions{
+ 						.fullReactionsCount = data.vcount().v,
+ 					};
+@@ -627,7 +633,8 @@
  			? DetectSeenType(item)
  			: Ui::WhoReadType::Reacted;
  		if (resolveWhoReacted) {
@@ -166,6 +192,243 @@ diff --git a/Telegram/SourceFiles/ayu/features/filters/filters_controller.h b/Te
  struct HiddenReason {
  	enum class Kind {
  		LocalBlock,
+diff --git a/Telegram/SourceFiles/data/data_message_reactions.cpp b/Telegram/SourceFiles/data/data_message_reactions.cpp
+--- a/Telegram/SourceFiles/data/data_message_reactions.cpp
++++ b/Telegram/SourceFiles/data/data_message_reactions.cpp
+@@ -387,6 +387,7 @@
+ 		MessageUpdate::Flag::Destroyed
+ 	) | rpl::on_next([=](const MessageUpdate &update) {
+ 		const auto item = update.item;
++		forgetReactionAuthors(item->fullId());
+ 		_pollingItems.remove(item);
+ 		_pollItems.remove(item);
+ 		_repaintItems.remove(item);
+@@ -1518,7 +1519,174 @@
+ 	}).send();
+ }
+ 
++// Per-session display metadata. Never edit the cloud reaction totals or the
++// unread state. Versions reject requests that predate a change or deletion.
++uint64 Reactions::reactionAuthorToken(not_null<HistoryItem*> item) {
++	const auto &settings = AyuSettings::getInstance();
++	if (!settings.filtersEnabled() || settings.shadowBanIds().empty()
++		|| !IsServerMsgId(item->id) || item->reactionsAreTags()
++		|| (!item->history()->peer->isChat() && !item->history()->peer->isMegagroup())) {
++		return 0;
++	}
++	if (_hiddenReactionPeers != settings.shadowBanIds()) {
++		_hiddenReactionPeers = settings.shadowBanIds();
++		_reactionAuthors.clear();
++	}
++	auto &entry = _reactionAuthors[item->fullId()];
++	if (!entry.token) {
++		entry.token = ++_nextAuthorToken;
++	}
++	return entry.token;
++}
++
++void Reactions::forgetReactionAuthors(FullMsgId id) {
++	_reactionAuthors.erase(id);
++}
++
++std::set<PeerId> Reactions::hiddenAuthors(
++		not_null<HistoryItem*> item,
++		const ReactionId &reaction) const {
++	const auto i = _reactionAuthors.find(item->fullId());
++	if (i == _reactionAuthors.end()
++		|| _hiddenReactionPeers != AyuSettings::getInstance().shadowBanIds()) {
++		return {};
++	}
++	const auto &hidden = i->second.hidden;
++	const auto j = hidden.find(reaction);
++	return (j == hidden.end()) ? std::set<PeerId>() : j->second;
++}
++
++void Reactions::learnReactionAuthors(
++		FullMsgId id,
++		uint64 token,
++		const MTPDmessages_messageReactionsList &data,
++		const ReactionId &only,
++		bool firstPage) {
++	if (!token) {
++		return;
++	}
++	const auto i = _reactionAuthors.find(id);
++	if (i == _reactionAuthors.end() || i->second.token != token) {
++		return;
++	}
++	const auto item = _owner->message(id);
++	if (!item || reactionAuthorToken(item) != token) {
++		return;
++	}
++	auto &entry = i->second;
++	auto found = entry.hidden;
++	const auto complete = firstPage && qs(data.vnext_offset().value_or_empty()).isEmpty()
++		&& data.vcount().v == data.vreactions().v.size();
++	if (complete) {
++		if (only.empty()) {
++			found.clear();
++			entry.retryAt = crl::now() + 300000;
++		} else {
++			found.erase(only);
++		}
++	}
++	for (const auto &vote : data.vreactions().v) {
++		const auto &row = vote.data();
++		const auto peer = peerFromMTP(row.vpeer_id());
++		if (row.is_my() || !peerIsUser(peer)
++			|| !_hiddenReactionPeers.contains(peerToUser(peer).bare)) {
++			continue;
++		}
++		const auto reaction = ReactionFromMTP(row.vreaction());
++		if (!reaction.empty() && !reaction.paid() && (only.empty() || only == reaction)
++			&& ranges::contains(item->reactions(), reaction, &MessageReaction::id)) {
++			found[reaction].insert(peer);
++		}
++	}
++	if (entry.hidden != found) {
++		entry.hidden = std::move(found);
++		crl::on_main(&_owner->session(), [=] {
++			const auto current = _reactionAuthors.find(id);
++			if (current != _reactionAuthors.end() && current->second.token == token) {
++				if (const auto message = _owner->message(id)) {
++					_owner->notifyItemDataChange(message);
++				}
++			}
++		});
++	}
++}
++
++void Reactions::pollReactionAuthors(not_null<HistoryItem*> item, crl::time now) {
++	if (!item->canViewReactions() || sending(item)) {
++		return;
++	}
++	const auto &recent = item->recentReactions();
++	const auto missing = ranges::any_of(item->reactions(), [&](const MessageReaction &r) {
++		if (r.id.paid() || r.count <= (r.my ? 1 : 0)) {
++			return false;
++		}
++		const auto i = recent.find(r.id);
++		return i == end(recent) || int(i->second.size()) < r.count;
++	});
++	if (!missing) {
++		return;
++	}
++	const auto token = reactionAuthorToken(item);
++	if (!token) {
++		return;
++	}
++	const auto id = item->fullId();
++	auto &entry = _reactionAuthors.at(id);
++	if (entry.retryAt <= now && _nextAuthorPage < now + 5000) {
++		entry.retryAt = now + 300000;
++		scheduleAuthorPage(id, token, QString(), 0);
++	}
++}
++
++void Reactions::scheduleAuthorPage(FullMsgId id, uint64 token, QString offset, int page) {
++	const auto now = crl::now();
++	const auto start = std::max(now + 80, _nextAuthorPage);
++	_nextAuthorPage = start + 350;
++	base::call_delayed(start - now, &_owner->session(), [=] {
++		const auto current = _reactionAuthors.find(id);
++		if (current == _reactionAuthors.end() || current->second.token != token) {
++			return;
++		}
++		const auto item = _owner->message(id);
++		if (!item || !item->canViewReactions() || !_owner->queryItemVisibility(item)
++			|| sending(item)) {
++			current->second.retryAt = 0;
++			return;
++		}
++		if (reactionAuthorToken(item) != token) {
++			return;
++		}
++		using Flag = MTPmessages_GetMessageReactionsList::Flag;
++		_owner->session().api().request(MTPmessages_GetMessageReactionsList(
++			MTP_flags(offset.isEmpty() ? Flag(0) : Flag::f_offset),
++			item->history()->peer->input(),
++			MTP_int(id.msg),
++			ReactionToMTP(ReactionId()),
++			MTP_string(offset),
++			MTP_int(100)
++		)).done([=](const MTPmessages_MessageReactionsList &result) {
++			result.match([&](const MTPDmessages_messageReactionsList &data) {
++				learnReactionAuthors(id, token, data, ReactionId(), page == 0);
++				const auto i = _reactionAuthors.find(id);
++				if (i == _reactionAuthors.end() || i->second.token != token) {
++					return;
++				}
++				const auto next = qs(data.vnext_offset().value_or_empty());
++				if (!next.isEmpty() && next != offset && page < 4) {
++					scheduleAuthorPage(id, token, next, page + 1);
++				}
++			});
++		}).fail([=] {
++			const auto i = _reactionAuthors.find(id);
++			if (i != _reactionAuthors.end() && i->second.token == token) {
++				i->second.retryAt = crl::now() + 60000;
++			}
++		}).send();
++	});
++}
++
+ void Reactions::poll(not_null<HistoryItem*> item, crl::time now) {
++	pollReactionAuthors(item, now);
+ 	// Group them by one second.
+ 	const auto last = item->lastReactionsRefreshTime();
+ 	const auto grouped = ((last + 999) / 1000) * 1000;
+diff --git a/Telegram/SourceFiles/data/data_message_reactions.h b/Telegram/SourceFiles/data/data_message_reactions.h
+--- a/Telegram/SourceFiles/data/data_message_reactions.h
++++ b/Telegram/SourceFiles/data/data_message_reactions.h
+@@ -8,6 +8,9 @@
+ #pragma once
+ 
+ #include "base/timer.h"
++#include <map>
++#include <set>
++#include <unordered_set>
+ #include "data/data_message_reaction_id.h"
+ #include "data/stickers/data_custom_emoji.h"
+ 
+@@ -145,6 +148,17 @@
+ 	[[nodiscard]] bool sending(not_null<HistoryItem*> item) const;
+ 
+ 	void poll(not_null<HistoryItem*> item, crl::time now);
++	uint64 reactionAuthorToken(not_null<HistoryItem*> item);
++	void forgetReactionAuthors(FullMsgId id);
++	void learnReactionAuthors(
++		FullMsgId id,
++		uint64 token,
++		const MTPDmessages_messageReactionsList &data,
++		const ReactionId &only,
++		bool firstPage);
++	[[nodiscard]] std::set<PeerId> hiddenAuthors(
++		not_null<HistoryItem*> item,
++		const ReactionId &reaction) const;
+ 
+ 	void updateAllInHistory(not_null<PeerData*> peer, bool enabled);
+ 
+@@ -353,6 +367,19 @@
+ 
+ 	base::flat_map<FullMsgId, mtpRequestId> _sentRequests;
+ 
++	struct AuthorLookup {
++		uint64 token = 0;
++		crl::time retryAt = 0;
++		std::map<ReactionId, std::set<PeerId>> hidden;
++	};
++	void pollReactionAuthors(not_null<HistoryItem*> item, crl::time now);
++	void scheduleAuthorPage(FullMsgId id, uint64 token, QString offset, int page);
++
++	std::map<FullMsgId, AuthorLookup> _reactionAuthors;
++	std::unordered_set<int64> _hiddenReactionPeers;
++	uint64 _nextAuthorToken = 0;
++	crl::time _nextAuthorPage = 0;
++
+ 	base::flat_map<not_null<HistoryItem*>, crl::time> _repaintItems;
+ 	base::Timer _repaintTimer;
+ 	base::flat_set<not_null<HistoryItem*>> _pollItems;
 diff --git a/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp b/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
 --- a/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
 +++ b/Telegram/SourceFiles/dialogs/dialogs_inner_widget.cpp
@@ -554,7 +817,23 @@ diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFile
  	}
  }
  
-@@ -4556,7 +4563,7 @@
+@@ -3968,6 +3975,7 @@
+ 	} else {
+ 		_reactions->add(reaction, addToRecent);
+ 	}
++	_history->owner().reactions().forgetReactionAuthors(fullId());
+ 	_history->owner().notifyItemDataChange(this);
+ }
+ 
+@@ -3981,6 +3989,7 @@
+ 	if (!_reactions->removeFromParticipant(participant, reaction)) {
+ 		return false;
+ 	}
++	_history->owner().reactions().forgetReactionAuthors(fullId());
+ 	if (_reactions->empty() && !_reactions->localPaidData()) {
+ 		_reactions = nullptr;
+ 		_flags &= ~MessageFlag::CanViewReactions;
+@@ -4556,7 +4565,7 @@
  	if (wasUnread != areCommentsUnread()) {
  		history()->owner().requestItemRepaint(this);
  	}
@@ -563,7 +842,7 @@ diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFile
  }
  
  void HistoryItem::clearReplies() {
-@@ -4634,7 +4641,7 @@
+@@ -4634,7 +4643,7 @@
  			}
  		}
  	}
@@ -572,6 +851,27 @@ diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFile
  	history()->owner().notifyItemDataChange(this);
  }
  
+@@ -5793,6 +5802,7 @@
+ 		_reactionsLastRefreshed = crl::now();
+ 	}
+ 	const auto changeToEmpty = [&] {
++		_history->owner().reactions().forgetReactionAuthors(fullId());
+ 		if (!_reactions) {
+ 			return false;
+ 		} else if (!_reactions->localPaidData()) {
+@@ -5837,7 +5847,11 @@
+ 		}
+ 		return false;
+ 	}
+-	return _reactions->change(list, recent, top, min);
++	const auto changed = _reactions->change(list, recent, top, min);
++	if (changed) {
++		_history->owner().reactions().forgetReactionAuthors(fullId());
++	}
++	return changed;
+ }
+ 
+ void HistoryItem::applyTTL(const MTPDmessage &data) {
 diff --git a/Telegram/SourceFiles/history/history_item_components.cpp b/Telegram/SourceFiles/history/history_item_components.cpp
 --- a/Telegram/SourceFiles/history/history_item_components.cpp
 +++ b/Telegram/SourceFiles/history/history_item_components.cpp
@@ -978,7 +1278,7 @@ diff --git a/Telegram/SourceFiles/history/view/history_view_service_message.cpp 
 diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions.cpp b/Telegram/SourceFiles/history/view/reactions/history_view_reactions.cpp
 --- a/Telegram/SourceFiles/history/view/reactions/history_view_reactions.cpp
 +++ b/Telegram/SourceFiles/history/view/reactions/history_view_reactions.cpp
-@@ -913,6 +913,37 @@
+@@ -913,6 +913,40 @@
  	}
  }
  
@@ -990,21 +1290,24 @@ diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions.
 +		|| item->history()->peer->isUser()) {
 +		return;
 +	}
-+	// Telegram may send only a sample. Remove only known participants,
-+	// never infer the total from the number of recent users.
++	// A user can occur in both the recent sample and a fetched page.
++	// Never subtract twice, and keep our own selected reaction.
 +	const auto &recent = item->recentReactions();
 +	for (auto i = counts.begin(); i != counts.end();) {
-+		const auto j = recent.find(i->id);
-+		if (j == end(recent) || i->id.paid() || i->count <= 0) {
++		if (i->id.paid() || i->count <= 0) {
 +			++i;
 +			continue;
 +		}
-+		for (const auto &entry : j->second) {
-+			if (!entry.my && i->count > (i->my ? 1 : 0)
-+				&& FiltersController::isBlocked(entry.peer)) {
-+				--i->count;
++		auto hidden = item->history()->owner().reactions().hiddenAuthors(item, i->id);
++		const auto j = recent.find(i->id);
++		if (j != end(recent)) {
++			for (const auto &entry : j->second) {
++				if (!entry.my && FiltersController::isBlocked(entry.peer)) {
++					hidden.insert(entry.peer->id);
++				}
 +			}
 +		}
++		i->count = std::max(i->my ? 1 : 0, i->count - int(hidden.size()));
 +		if (i->count > 0) {
 +			++i;
 +		} else {
@@ -1016,7 +1319,7 @@ diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions.
  InlineListData InlineListDataFromMessage(not_null<Element*> view) {
  	using Flag = InlineListData::Flag;
  	const auto item = view->data();
-@@ -991,7 +1022,9 @@
+@@ -991,7 +1025,9 @@
  			}
  			return true;
  		}();
@@ -1027,7 +1330,7 @@ diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions.
  			result.recent.reserve(recent.size());
  			for (const auto &[id, list] : recent) {
  				auto &out = result.recent.emplace(id).first->second;
-@@ -1049,7 +1082,8 @@
+@@ -1049,7 +1085,8 @@
  	if (const auto group = groups->find(item)) {
  		item = group->items.front();
  	}
@@ -1062,7 +1365,35 @@ diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions_
  #include "history/history.h"
  #include "api/api_who_reacted.h"
  #include "ui/controls/who_reacted_context_action.h"
-@@ -469,7 +470,7 @@
+@@ -25,6 +26,7 @@
+ #include "ui/widgets/popup_menu.h"
+ #include "ui/painter.h"
+ #include "data/stickers/data_custom_emoji.h"
++#include "data/data_message_reactions.h"
+ #include "data/data_message_reaction_id.h"
+ #include "main/main_session.h"
+ #include "data/data_session.h"
+@@ -444,6 +446,11 @@
+ 		? _allOffset
+ 		: _filteredOffset;
+ 
++	const auto source = session().data().message(_itemId);
++	const auto authorToken = source
++		? session().data().reactions().reactionAuthorToken(source)
++		: uint64(0);
++	const auto firstAuthorPage = offset.isEmpty();
+ 	using Flag = MTPmessages_GetMessageReactionsList::Flag;
+ 	const auto flags = Flag(0)
+ 		| (offset.isEmpty() ? Flag(0) : Flag::f_offset)
+@@ -463,13 +470,15 @@
+ 			const auto sessionData = &session().data();
+ 			sessionData->processUsers(data.vusers());
+ 			sessionData->processChats(data.vchats());
++			sessionData->reactions().learnReactionAuthors(
++				_itemId, authorToken, data, reaction, firstAuthorPage);
+ 			(filtered ? _filteredOffset : _allOffset)
+ 				= data.vnext_offset().value_or_empty();
+ 			for (const auto &reaction : data.vreactions().v) {
  				reaction.match([&](const MTPDmessagePeerReaction &data) {
  					const auto peer = sessionData->peerLoaded(
  						peerFromMTP(data.vpeer_id()));
@@ -1071,7 +1402,7 @@ diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions_
  						return;
  					}
  					const auto reaction = Data::ReactionFromMTP(
-@@ -638,7 +639,9 @@
+@@ -638,7 +647,9 @@
  		Data::ReactionId selected,
  		std::shared_ptr<Api::WhoReadList> whoReadIds) {
  	const auto proj = &Data::MessageReaction::id;
@@ -1082,7 +1413,7 @@ diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions_
  		selected = {};
  	}
  	return (selected.empty() && whoReadIds && !whoReadIds->list.empty())
-@@ -656,6 +659,9 @@
+@@ -656,6 +667,9 @@
  	auto map = item
  		? item->reactions()
  		: std::vector<Data::MessageReaction>();
