@@ -1,57 +1,109 @@
+diff --git a/Telegram/SourceFiles/api/api_who_reacted.cpp b/Telegram/SourceFiles/api/api_who_reacted.cpp
+--- a/Telegram/SourceFiles/api/api_who_reacted.cpp
++++ b/Telegram/SourceFiles/api/api_who_reacted.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "api/api_global_privacy.h"
+ #include "history/history_item.h"
++#include "history/view/reactions/history_view_reactions.h"
+ #include "history/history.h"
+ #include "data/stickers/data_custom_emoji.h"
+ #include "data/data_peer.h"
+@@ -627,7 +628,8 @@
+ 			? DetectSeenType(item)
+ 			: Ui::WhoReadType::Reacted;
+ 		if (resolveWhoReacted) {
+-			const auto &list = item->reactions();
++			auto list = item->reactions();
++			HistoryView::Reactions::FilterKnownReactionCounts(item, list);
+ 			state->current.fullReactionsCount = [&] {
+ 				if (reaction.empty()) {
+ 					return ranges::accumulate(
 diff --git a/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp b/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp
 --- a/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp
 +++ b/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp
-@@ -87,6 +87,62 @@
+@@ -11,6 +11,8 @@
+ #include "ayu/features/filters/filters_cache_controller.h"
+ #include "ayu/features/filters/filters_utils.h"
+ #include "ayu/utils/telegram_helpers.h"
++#include "apiwrap.h"
++#include "main/main_session.h"
+ #include "data/data_peer.h"
+ #include "data/data_peer_id.h"
+ #include "data/data_session.h"
+@@ -85,6 +87,112 @@
+ 		}
+ 	}
  	return std::nullopt;
- }
- 
++}
++
 +namespace {
 +
 +enum class ReplyVisibility { Visible, Pending, Hidden };
 +
 +[[nodiscard]] ReplyVisibility ShadowReplyVisibility(
-+		not_null<HistoryItem*> item) {
-+	const auto reply = item->Get<HistoryMessageReply>();
-+	if (!reply || item->out() || !item->isRegular() || item->isService()) {
++		not_null<HistoryItem*> item,
++		HistoryItem **waiting = nullptr) {
++	const auto first = item->Get<HistoryMessageReply>();
++	if (!first || item->out() || !item->isRegular() || item->isService()) {
 +		return ReplyVisibility::Visible;
 +	}
 +	const auto &settings = AyuSettings::getInstance();
-+	if (!settings.filtersEnabled() || settings.shadowBanIds().empty()) {
-+		return ReplyVisibility::Visible;
-+	}
 +	const auto history = item->history();
 +	const auto peer = history->peer;
-+	const auto target = item->replyToFullId();
-+	if ((!peer->isChat() && !peer->isMegagroup())
-+		|| target.peer != peer->id
-+		|| !IsServerMsgId(target.msg)
-+		|| target.msg == item->id
-+		|| (history->isForum()
-+			&& reply->topicPost()
-+			&& target.msg == item->topicRootId()
-+			&& !reply->manualQuote())) {
++	if (!settings.filtersEnabled() || settings.shadowBanIds().empty()
++		|| (!peer->isChat() && !peer->isMegagroup())) {
 +		return ReplyVisibility::Visible;
 +	}
-+
-+	// WHY: isEmpty() includes hidden messages and drops resolvedMessage.
-+	// Check only the original sender, never the parent's filter status.
-+	if (const auto parent = history->owner().message(target)) {
++	const auto hidden = [&](PeerId sender) {
++		return sender && peerIsUser(sender)
++			&& settings.isShadowBanned(peerToUser(sender).bare);
++	};
++	// Follow real direct reply edges only. A forum topic root isn't a reply
++	// to its creator. Strictly descending IDs rule out circular references.
++	auto cursor = item.get();
++	while (const auto reply = cursor->Get<HistoryMessageReply>()) {
++		const auto target = cursor->replyToFullId();
++		if (reply->storyId()
++			|| (history->isForum() && reply->topicPost()
++				&& (!cursor->topicRootId() || target.msg == cursor->topicRootId()) && !reply->manualQuote())) {
++			break;
++		}
++		const auto external = reply->fields().externalSenderId;
++		if (target.peer == peer->id && hidden(external)) {
++			first->shadowOrigin = external;
++			return ReplyVisibility::Hidden;
++		}
++		if (target.peer != peer->id || !IsServerMsgId(target.msg)
++			|| target.msg >= cursor->id) {
++			break;
++		}
++		const auto parent = history->owner().message(target);
++		if (!parent || parent->history() != history || !parent->isRegular()) {
++			if (hidden(reply->knownReplyAuthor) || hidden(reply->shadowOrigin)) {
++				first->shadowOrigin = hidden(reply->knownReplyAuthor)
++					? reply->knownReplyAuthor : reply->shadowOrigin;
++				return ReplyVisibility::Hidden;
++			}
++			if (parent || reply->unavailable() || external || reply->knownReplyAuthor) {
++				break;
++			}
++			if (waiting) {
++				*waiting = cursor;
++			}
++			return ReplyVisibility::Pending;
++		}
 +		const auto author = parent->from();
-+		return (parent->history() == history
-+			&& author->isUser()
-+			&& settings.isShadowBanned(getDialogIdFromPeer(author)))
-+			? ReplyVisibility::Hidden
-+			: ReplyVisibility::Visible;
++		if (author->isUser() && hidden(author->id)) {
++			first->shadowOrigin = author->id;
++			return ReplyVisibility::Hidden;
++		}
++		if (parent->out() || parent->isService()) {
++			break;
++		}
++		cursor = parent;
 +	}
-+	const auto sender = reply->fields().externalSenderId;
-+	if (sender && peerIsUser(sender)) {
-+		return settings.isShadowBanned(peerToUser(sender).bare)
-+			? ReplyVisibility::Hidden
-+			: ReplyVisibility::Visible;
-+	}
-+	return reply->unavailable()
-+		? ReplyVisibility::Visible
-+		: ReplyVisibility::Pending;
++	return ReplyVisibility::Visible;
 +}
 +
 +} // namespace
@@ -61,10 +113,38 @@ diff --git a/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp b/
 +		&& ShadowReplyVisibility(item) == ReplyVisibility::Pending;
 +}
 +
++void resolveShadowAncestors(not_null<HistoryItem*> item) {
++	auto waiting = static_cast<HistoryItem*>(nullptr);
++	if (showingFilteredMessages.contains(item->history()->peer->id.value)
++		|| ShadowReplyVisibility(item, &waiting) != ReplyVisibility::Pending
++		|| !waiting || waiting == item.get()) {
++		return;
++	}
++	const auto reply = item->Get<HistoryMessageReply>();
++	const auto target = waiting->replyToFullId();
++	if (reply->pendingAncestor == target.msg || reply->ancestorFetches >= 6) {
++		return;
++	}
++	reply->pendingAncestor = target.msg;
++	++reply->ancestorFetches;
++	const auto session = &item->history()->session();
++	const auto id = item->fullId();
++	session->api().requestMessageData(item->history()->peer, target.msg, [=] {
++		const auto child = session->data().message(id);
++		if (!child) {
++			return;
++		}
++		if (session->data().message(target)) {
++			resolveShadowAncestors(child);
++		}
++		session->data().requestItemResize(child);
++		child->history()->previewDependencyResolved(id.msg);
++		child->history()->updateChatListEntryPostponed();
++	});
+ }
+ 
  std::optional<HiddenReason> localBanReason(not_null<HistoryItem*> item) {
- 	const auto &settings = AyuSettings::getInstance();
- 	const auto shadowBanned = [&](PeerData *peer) {
-@@ -108,6 +164,9 @@
+@@ -108,6 +216,9 @@
  			return HiddenReason{ .kind = HiddenReason::Kind::LocalBlock };
  		}
  	}
@@ -77,11 +157,12 @@ diff --git a/Telegram/SourceFiles/ayu/features/filters/filters_controller.cpp b/
 diff --git a/Telegram/SourceFiles/ayu/features/filters/filters_controller.h b/Telegram/SourceFiles/ayu/features/filters/filters_controller.h
 --- a/Telegram/SourceFiles/ayu/features/filters/filters_controller.h
 +++ b/Telegram/SourceFiles/ayu/features/filters/filters_controller.h
-@@ -20,6 +20,7 @@
+@@ -20,6 +20,8 @@
  bool isBlocked(not_null<HistoryItem*> item);
  bool isBlocked(not_null<PeerData*> peer);
  bool filtered(not_null<HistoryItem*> historyItem);
 +[[nodiscard]] bool pendingShadowReply(not_null<HistoryItem*> item);
++void resolveShadowAncestors(not_null<HistoryItem*> item);
  struct HiddenReason {
  	enum class Kind {
  		LocalBlock,
@@ -452,10 +533,11 @@ diff --git a/Telegram/SourceFiles/history/history.h b/Telegram/SourceFiles/histo
 diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFiles/history/history_item.cpp
 --- a/Telegram/SourceFiles/history/history_item.cpp
 +++ b/Telegram/SourceFiles/history/history_item.cpp
-@@ -1154,6 +1154,11 @@
+@@ -1154,6 +1154,12 @@
  		const auto documentId = reply->replyToDocumentId;
  		const auto webpageId = reply->replyToWebPageId;
  		reply->updateData(this, true);
++		FiltersController::resolveShadowAncestors(this);
 +		_history->previewDependencyResolved(id);
 +		if (_history->chatListMessage() == this
 +			&& !AyuSettings::getInstance().shadowBanIds().empty()) {
@@ -464,6 +546,114 @@ diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFile
  		const auto mediaIdChanged = (documentId != reply->replyToDocumentId)
  			|| (webpageId != reply->replyToWebPageId);
  		if (mediaIdChanged && generateLocalEntitiesByReply()) {
+@@ -1310,6 +1316,7 @@
+ 		resolveDependent(dependent);
+ 	} else if (const auto reply = Get<HistoryMessageReply>()) {
+ 		resolveDependent(reply);
++		FiltersController::resolveShadowAncestors(this);
+ 	}
+ }
+ 
+@@ -4556,7 +4563,7 @@
+ 	if (wasUnread != areCommentsUnread()) {
+ 		history()->owner().requestItemRepaint(this);
+ 	}
+-	refreshRepliesText(views, megagroupChanged);
++	refreshRepliesText(views, megagroupChanged || (channelId && (recentChanged || countsChanged)));
+ }
+ 
+ void HistoryItem::clearReplies() {
+@@ -4634,7 +4641,7 @@
+ 			}
+ 		}
+ 	}
+-	refreshRepliesText(views);
++	refreshRepliesText(views, bool(views->commentsMegagroupId));
+ 	history()->owner().notifyItemDataChange(this);
+ }
+ 
+diff --git a/Telegram/SourceFiles/history/history_item_components.cpp b/Telegram/SourceFiles/history/history_item_components.cpp
+--- a/Telegram/SourceFiles/history/history_item_components.cpp
++++ b/Telegram/SourceFiles/history/history_item_components.cpp
+@@ -610,6 +610,10 @@
+ 			peerId,
+ 			_fields.messageId);
+ 		if (resolvedMessage) {
++			const auto author = resolvedMessage->from();
++			if (author->isUser()) {
++				knownReplyAuthor = author->id;
++			}
+ 			if (resolvedMessage->isEmpty()) {
+ 				// Really it is deleted.
+ 				resolvedMessage = nullptr;
+@@ -685,12 +689,20 @@
+ 		resolvedMessage = nullptr;
+ 	}
+ 	_fields.externalPeerId = PeerId();
++	knownReplyAuthor = PeerId();
++	shadowOrigin = PeerId();
++	pendingAncestor = MsgId();
++	ancestorFetches = 0;
+ 	_fields.messageId = message->id;
+ 	_unavailable = 0;
+ 	updateData(holder, true);
+ }
+ 
+ void HistoryMessageReply::set(ReplyFields fields) {
++	knownReplyAuthor = PeerId();
++	shadowOrigin = PeerId();
++	pendingAncestor = MsgId();
++	ancestorFetches = 0;
+ 	_fields = std::move(fields);
+ }
+ 
+@@ -702,6 +714,10 @@
+ 	_fields.topicPost = topicPost ? 1 : 0;
+ 	if ((_fields.messageId != messageId)
+ 		&& !IsServerMsgId(_fields.messageId)) {
++		knownReplyAuthor = PeerId();
++		shadowOrigin = PeerId();
++		pendingAncestor = MsgId();
++		ancestorFetches = 0;
+ 		_fields.messageId = messageId;
+ 		updateData(holder);
+ 	}
+diff --git a/Telegram/SourceFiles/history/history_item_components.h b/Telegram/SourceFiles/history/history_item_components.h
+--- a/Telegram/SourceFiles/history/history_item_components.h
++++ b/Telegram/SourceFiles/history/history_item_components.h
+@@ -431,6 +431,11 @@
+ 
+ 	DocumentId replyToDocumentId = 0;
+ 	WebPageId replyToWebPageId = 0;
++	// Session-local origin for a reply whose original was filtered or evicted.
++	PeerId knownReplyAuthor = 0;
++	PeerId shadowOrigin = 0;
++	MsgId pendingAncestor = 0;
++	int ancestorFetches = 0;
+ 	ReplyToMessagePointer resolvedMessage;
+ 	ReplyToStoryPointer resolvedStory;
+ 
+diff --git a/Telegram/SourceFiles/history/history_item_helpers.cpp b/Telegram/SourceFiles/history/history_item_helpers.cpp
+--- a/Telegram/SourceFiles/history/history_item_helpers.cpp
++++ b/Telegram/SourceFiles/history/history_item_helpers.cpp
+@@ -62,6 +62,7 @@
+ 
+ // AyuGram includes
+ #include "ayu/ayu_settings.h"
++#include "ayu/features/filters/filters_controller.h"
+ #include "ayu/utils/telegram_helpers.h"
+ 
+ 
+@@ -1349,7 +1350,8 @@
+ 				continue;
+ 			}
+ 			const auto user = reaction.peer->asUser();
+-			if (!user || ranges::contains(wasUsers, user)) {
++			if (!user || FiltersController::isBlocked(reaction.peer)
++				|| ranges::contains(wasUsers, user)) {
+ 				continue;
+ 			}
+ 			if (from == Api::ReactionsNotifyFrom::Contacts
 diff --git a/Telegram/SourceFiles/history/view/history_view_chat_section.cpp b/Telegram/SourceFiles/history/view/history_view_chat_section.cpp
 --- a/Telegram/SourceFiles/history/view/history_view_chat_section.cpp
 +++ b/Telegram/SourceFiles/history/view/history_view_chat_section.cpp
@@ -489,7 +679,15 @@ diff --git a/Telegram/SourceFiles/history/view/history_view_chat_section.cpp b/T
 diff --git a/Telegram/SourceFiles/history/view/history_view_element.cpp b/Telegram/SourceFiles/history/view/history_view_element.cpp
 --- a/Telegram/SourceFiles/history/view/history_view_element.cpp
 +++ b/Telegram/SourceFiles/history/view/history_view_element.cpp
-@@ -2682,7 +2682,7 @@
+@@ -82,6 +82,7 @@
+ // AyuGram includes
+ #include "data/data_groups.h"
+ #include "ayu/ayu_settings.h"
++#include "ayu/features/filters/filters_controller.h"
+ #include "ayu/features/message_shot/message_shot.h"
+ #include "ayu/utils/telegram_helpers.h"
+ #include "styles/style_ayu_styles.h"
+@@ -2682,7 +2683,7 @@
  }
  
  bool Element::displayDate() const {
@@ -498,7 +696,7 @@ diff --git a/Telegram/SourceFiles/history/view/history_view_element.cpp b/Telegr
  }
  
  bool Element::isInOneDayWithPrevious() const {
-@@ -2690,7 +2690,7 @@
+@@ -2690,7 +2691,7 @@
  }
  
  bool Element::displayForumThreadBar() const {
@@ -507,6 +705,17 @@ diff --git a/Telegram/SourceFiles/history/view/history_view_element.cpp b/Telegr
  }
  
  bool Element::isInOneBunchWithPrevious() const {
+@@ -3714,7 +3715,9 @@
+ void Element::animateUnreadReactions() {
+ 	const auto &recent = data()->recentReactions();
+ 	for (const auto &[id, list] : recent) {
+-		if (ranges::contains(list, true, &Data::RecentReaction::unread)) {
++		if (ranges::any_of(list, [](const Data::RecentReaction &entry) {
++			return entry.unread && !FiltersController::isBlocked(entry.peer);
++		})) {
+ 			animateReaction({ .id = id });
+ 		}
+ 	}
 diff --git a/Telegram/SourceFiles/history/view/history_view_message.cpp b/Telegram/SourceFiles/history/view/history_view_message.cpp
 --- a/Telegram/SourceFiles/history/view/history_view_message.cpp
 +++ b/Telegram/SourceFiles/history/view/history_view_message.cpp
@@ -518,7 +727,89 @@ diff --git a/Telegram/SourceFiles/history/view/history_view_message.cpp b/Telegr
  #include "ayu/features/message_shot/message_shot.h"
  #include "styles/style_ayu_icons.h"
  
-@@ -1801,6 +1802,11 @@
+@@ -563,6 +564,67 @@
+ 	}
+ 	const auto pill = ComputeBadgePillGeometry(badge);
+ 	return pill.width + boostWidth;
++}
++
++struct VisibleComments {
++	HistoryMessageViews::Part label;
++	HistoryMessageViews::Part small;
++	std::vector<PeerId> peers;
++	bool showDot = true;
++};
++
++[[nodiscard]] VisibleComments FilteredComments(
++		not_null<HistoryItem*> item,
++		const HistoryMessageViews *views) {
++	auto result = VisibleComments();
++	if (!views) {
++		return result;
++	}
++	result.label = views->replies;
++	result.small = views->repliesSmall;
++	auto &owner = item->history()->owner();
++	auto excluded = PeerId();
++	if (views->commentsMegagroupId && views->commentsMaxId
++		&& !AyuSettings::getInstance().shadowBanIds().empty()) {
++		const auto latest = owner.message(
++			peerFromChannel(views->commentsMegagroupId),
++			views->commentsMaxId);
++		if (latest && !latest->out() && FiltersController::isBlocked(latest)) {
++			excluded = latest->from()->id;
++		}
++	}
++	auto known = std::vector<PeerId>();
++	auto removed = 0;
++	for (const auto id : views->recentRepliers) {
++		if (!id || ranges::contains(known, id)) {
++			continue;
++		}
++		known.push_back(id);
++		if (id == excluded || FiltersController::isBlocked(owner.peer(id))) {
++			++removed;
++		} else if (result.peers.size() < HistoryMessageViews::kMaxRecentRepliers) {
++			result.peers.push_back(id);
++		}
++	}
++	if (excluded && !ranges::contains(known, excluded)) {
++		known.push_back(excluded);
++		++removed;
++	}
++	if (removed && views->commentsMegagroupId) {
++		// Recent authors are not per-author totals. Use a neutral button
++		// when an exact visible count cannot be derived from the sample.
++		const auto count = (views->replies.count == int(known.size()))
++			? (views->replies.count - removed)
++			: 0;
++		result.showDot = false;
++		result.label.text = (count > 0)
++			? tr::lng_comments_open_count(tr::now, lt_count_short, count)
++			: tr::lng_comments_open_none(tr::now);
++		result.small.text = (count > 0) ? QString::number(count) : QString();
++		result.label.textWidth = st::semiboldFont->width(result.label.text);
++		result.small.textWidth = st::semiboldFont->width(result.small.text);
++	}
++	return result;
+ }
+ 
+ } // namespace
+@@ -1438,7 +1500,12 @@
+ 	const auto &summary = item->summaryEntry();
+ 	const auto showSummaryReply = !summary.result.empty() && summary.shown;
+ 
+-	if (replyData && !_hideReply) {
++	const auto missingQuote = replyData && replyData->unavailable()
++		&& !replyData->displaying() && !replyData->storyId()
++		&& !item->out() && (history()->peer->isChat() || history()->peer->isMegagroup())
++		&& AyuSettings::getInstance().filtersEnabled()
++		&& !AyuSettings::getInstance().shadowBanIds().empty();
++	if (replyData && !_hideReply && !missingQuote) {
+ 		AddComponents(Reply::Bit());
+ 	} else {
+ 		RemoveComponents(Reply::Bit());
+@@ -1801,6 +1868,11 @@
  }
  
  int Message::marginTop() const {
@@ -530,7 +821,7 @@ diff --git a/Telegram/SourceFiles/history/view/history_view_message.cpp b/Telegr
  	auto result = 0;
  	if (!isHidden()) {
  		if (isAttachedToPrevious()) {
-@@ -1846,6 +1852,9 @@
+@@ -1846,6 +1918,9 @@
  }
  
  void Message::draw(Painter &p, const PaintContext &context) const {
@@ -540,6 +831,125 @@ diff --git a/Telegram/SourceFiles/history/view/history_view_message.cpp b/Telegr
  	auto g = countGeometry();
  	if (g.width() < 1) {
  		return;
+@@ -2457,6 +2532,7 @@
+ 	}
+ 	const auto stm = context.messageStyle();
+ 	const auto views = data()->Get<HistoryMessageViews>();
++	const auto filtered = FilteredComments(data(), views);
+ 
+ 	g.setHeight(g.height() - st::historyCommentsButtonHeight);
+ 	const auto top = g.top() + g.height();
+@@ -2500,18 +2576,7 @@
+ 	} else {
+ 		auto &list = _comments->userpics;
+ 		const auto limit = HistoryMessageViews::kMaxRecentRepliers;
+-		auto filteredRepliers = std::vector<PeerId>();
+-		filteredRepliers.reserve(std::min(int(views->recentRepliers.size()), limit));
+-		for (const auto peerId : views->recentRepliers) {
+-			const auto peer = history()->owner().peer(peerId);
+-			if (!peer || FiltersController::isBlocked(peer)) {
+-				continue;
+-			}
+-			filteredRepliers.push_back(peerId);
+-			if (filteredRepliers.size() == limit) {
+-				break;
+-			}
+-		}
++		const auto &filteredRepliers = filtered.peers;
+ 		const auto count = int(filteredRepliers.size());
+ 		if (!count) {
+ 			const auto &icon = stm->historyComments;
+@@ -2542,18 +2607,11 @@
+ 			return false;
+ 		}();
+ 		if (regenerate) {
+-			for (auto i = 0; i != count; ++i) {
+-				const auto peerId = filteredRepliers[i];
+-				if (i == list.size()) {
+-					list.push_back(UserpicInRow{
+-						history()->owner().peer(peerId)
+-					});
+-				} else if (list[i].peer->id != peerId) {
+-					list[i].peer = history()->owner().peer(peerId);
+-				}
+-			}
+-			while (list.size() > count) {
+-				list.pop_back();
++			list.clear();
++			for (const auto peerId : filteredRepliers) {
++				list.push_back(UserpicInRow{
++					history()->owner().peer(peerId)
++				});
+ 			}
+ 			GenerateUserpicsInRow(
+ 				_comments->cachedUserpics,
+@@ -2578,16 +2636,16 @@
+ 		left,
+ 		textTop,
+ 		width,
+-		views ? views->replies.text : tr::lng_replies_view_original(tr::now),
+-		views ? views->replies.textWidth : -1);
+-
+-	if (views && data()->areCommentsUnread()) {
++		views ? filtered.label.text : tr::lng_replies_view_original(tr::now),
++		views ? filtered.label.textWidth : -1);
++
++	if (views && filtered.showDot && data()->areCommentsUnread()) {
+ 		p.setPen(Qt::NoPen);
+ 		p.setBrush(stm->msgFileBg);
+ 
+ 		{
+ 			PainterHighQualityEnabler hq(p);
+-			p.drawEllipse(style::rtlrect(left + views->replies.textWidth + st::mediaUnreadSkip, textTop + st::mediaUnreadTop, st::mediaUnreadSize, st::mediaUnreadSize, width));
++			p.drawEllipse(style::rtlrect(left + filtered.label.textWidth + st::mediaUnreadSkip, textTop + st::mediaUnreadTop, st::mediaUnreadSize, st::mediaUnreadSize, width));
+ 		}
+ 	}
+ }
+@@ -6061,7 +6119,7 @@
+ 			+ st::historyCommentsSkipRight
+ 			+ st::mediaUnreadSkip
+ 			+ st::mediaUnreadSize;
+-		accumulate_max(result, added + views->replies.textWidth);
++		accumulate_max(result, added + FilteredComments(data(), views).label.textWidth);
+ 	} else if (data()->externalReply()) {
+ 		const auto added = st::historyCommentsIn.width()
+ 			+ st::historyCommentsSkipLeft
+@@ -6125,11 +6183,12 @@
+ 	} else if (displayRightActionComments()) {
+ 		const auto views = data()->Get<HistoryMessageViews>();
+ 		Assert(views != nullptr);
+-		return (views->repliesSmall.textWidth > 0)
++		const auto small = FilteredComments(data(), views).small;
++		return (small.textWidth > 0)
+ 			? QSize(
+ 				std::max(
+ 					st::historyFastShareSize,
+-					2 * st::historyFastShareBottom + views->repliesSmall.textWidth),
++					2 * st::historyFastShareBottom + small.textWidth),
+ 				st::historyFastShareSize + st::historyFastShareBottom + st::semiboldFont->height)
+ 			: QSize(st::historyFastShareSize, st::historyFastShareSize);
+ 	}
+@@ -6249,15 +6308,16 @@
+ 			outerWidth);
+ 		const auto views = data()->Get<HistoryMessageViews>();
+ 		Assert(views != nullptr);
+-		if (views->repliesSmall.textWidth > 0) {
++		const auto small = FilteredComments(data(), views).small;
++		if (small.textWidth > 0) {
+ 			p.setPen(st->msgServiceFg());
+ 			p.setFont(st::semiboldFont);
+ 			p.drawTextLeft(
+-				left + (size->width() - views->repliesSmall.textWidth) / 2,
++				left + (size->width() - small.textWidth) / 2,
+ 				top + st::historyFastShareSize,
+ 				outerWidth,
+-				views->repliesSmall.text,
+-				views->repliesSmall.textWidth);
++				small.text,
++				small.textWidth);
+ 		}
+ 	} else if (_rightAction->second) {
+ 		st->historyFastCloseIcon().paintInCenter(
 diff --git a/Telegram/SourceFiles/history/view/history_view_service_message.cpp b/Telegram/SourceFiles/history/view/history_view_service_message.cpp
 --- a/Telegram/SourceFiles/history/view/history_view_service_message.cpp
 +++ b/Telegram/SourceFiles/history/view/history_view_service_message.cpp
@@ -565,6 +975,123 @@ diff --git a/Telegram/SourceFiles/history/view/history_view_service_message.cpp 
  	auto g = countGeometry();
  	if (g.width() < 1) {
  		return;
+diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions.cpp b/Telegram/SourceFiles/history/view/reactions/history_view_reactions.cpp
+--- a/Telegram/SourceFiles/history/view/reactions/history_view_reactions.cpp
++++ b/Telegram/SourceFiles/history/view/reactions/history_view_reactions.cpp
+@@ -913,6 +913,37 @@
+ 	}
+ }
+ 
++void FilterKnownReactionCounts(
++		not_null<HistoryItem*> item,
++		std::vector<MessageReaction> &counts) {
++	if (!AyuSettings::getInstance().filtersEnabled()
++		|| item->reactionsAreTags()
++		|| item->history()->peer->isUser()) {
++		return;
++	}
++	// Telegram may send only a sample. Remove only known participants,
++	// never infer the total from the number of recent users.
++	const auto &recent = item->recentReactions();
++	for (auto i = counts.begin(); i != counts.end();) {
++		const auto j = recent.find(i->id);
++		if (j == end(recent) || i->id.paid() || i->count <= 0) {
++			++i;
++			continue;
++		}
++		for (const auto &entry : j->second) {
++			if (!entry.my && i->count > (i->my ? 1 : 0)
++				&& FiltersController::isBlocked(entry.peer)) {
++				--i->count;
++			}
++		}
++		if (i->count > 0) {
++			++i;
++		} else {
++			i = counts.erase(i);
++		}
++	}
++}
++
+ InlineListData InlineListDataFromMessage(not_null<Element*> view) {
+ 	using Flag = InlineListData::Flag;
+ 	const auto item = view->data();
+@@ -991,7 +1022,9 @@
+ 			}
+ 			return true;
+ 		}();
+-		if (showUserpics) {
++		if (!showUserpics) {
++			FilterKnownReactionCounts(item, result.reactions);
++		} else {
+ 			result.recent.reserve(recent.size());
+ 			for (const auto &[id, list] : recent) {
+ 				auto &out = result.recent.emplace(id).first->second;
+@@ -1049,7 +1082,8 @@
+ 	if (const auto group = groups->find(item)) {
+ 		item = group->items.front();
+ 	}
+-	const auto &list = item->reactions();
++	auto list = item->reactions();
++	FilterKnownReactionCounts(item, list);
+ 	const auto i = ranges::find(list, id, &Data::MessageReaction::id);
+ 	if (i == end(list) || !i->count) {
+ 		return {};
+diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions.h b/Telegram/SourceFiles/history/view/reactions/history_view_reactions.h
+--- a/Telegram/SourceFiles/history/view/reactions/history_view_reactions.h
++++ b/Telegram/SourceFiles/history/view/reactions/history_view_reactions.h
+@@ -159,6 +159,10 @@
+ 
+ };
+ 
++void FilterKnownReactionCounts(
++	not_null<HistoryItem*> item,
++	std::vector<MessageReaction> &counts);
++
+ [[nodiscard]] InlineListData InlineListDataFromMessage(
+ 	not_null<Element*> view);
+ 
+diff --git a/Telegram/SourceFiles/history/view/reactions/history_view_reactions_list.cpp b/Telegram/SourceFiles/history/view/reactions/history_view_reactions_list.cpp
+--- a/Telegram/SourceFiles/history/view/reactions/history_view_reactions_list.cpp
++++ b/Telegram/SourceFiles/history/view/reactions/history_view_reactions_list.cpp
+@@ -15,6 +15,7 @@
+ #include "info/profile/info_profile_widget.h"
+ #include "window/window_session_controller.h"
+ #include "history/history_item.h"
++#include "history/view/reactions/history_view_reactions.h"
+ #include "history/history.h"
+ #include "api/api_who_reacted.h"
+ #include "ui/controls/who_reacted_context_action.h"
+@@ -469,7 +470,7 @@
+ 				reaction.match([&](const MTPDmessagePeerReaction &data) {
+ 					const auto peer = sessionData->peerLoaded(
+ 						peerFromMTP(data.vpeer_id()));
+-					if (!peer) {
++					if (!peer || FiltersController::isBlocked(peer)) {
+ 						return;
+ 					}
+ 					const auto reaction = Data::ReactionFromMTP(
+@@ -638,7 +639,9 @@
+ 		Data::ReactionId selected,
+ 		std::shared_ptr<Api::WhoReadList> whoReadIds) {
+ 	const auto proj = &Data::MessageReaction::id;
+-	if (!ranges::contains(item->reactions(), selected, proj)) {
++	auto visible = item->reactions();
++	FilterKnownReactionCounts(item, visible);
++	if (!ranges::contains(visible, selected, proj)) {
+ 		selected = {};
+ 	}
+ 	return (selected.empty() && whoReadIds && !whoReadIds->list.empty())
+@@ -656,6 +659,9 @@
+ 	auto map = item
+ 		? item->reactions()
+ 		: std::vector<Data::MessageReaction>();
++	if (item) {
++		FilterKnownReactionCounts(item, map);
++	}
+ 	if (whoReadIds && !whoReadIds->list.empty()) {
+ 		map.push_back({
+ 			.id = Data::ReactionId{ u"read"_q },
 diff --git a/Telegram/SourceFiles/window/notifications_manager.cpp b/Telegram/SourceFiles/window/notifications_manager.cpp
 --- a/Telegram/SourceFiles/window/notifications_manager.cpp
 +++ b/Telegram/SourceFiles/window/notifications_manager.cpp
