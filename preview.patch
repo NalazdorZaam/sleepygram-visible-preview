@@ -112,7 +112,7 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
  #include "data/data_forum_topic.h"
  #include "data/data_peer_values.h"
  #include "data/data_saved_sublist.h"
-@@ -71,6 +72,62 @@
+@@ -71,6 +72,70 @@
  });
  
  const auto kPsaBadgePrefix = "cloud_lng_badge_psa_";
@@ -130,83 +130,87 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
 +		return last;
 +	}
 +
++	auto uncertain = false;
 +	const auto lookup = [&](MsgId id) -> HistoryItem* {
 +		const auto item = history->owner().message(history->peer->id, id);
-+		return (item
-+			&& item->history().get() == history
++		if (!item || FiltersController::pendingShadowReply(item)) {
++			uncertain = true;
++			return nullptr;
++		}
++		return (item->history().get() == history
 +			&& item->isRegular()
 +			&& !item->isEmpty()
 +			&& !item->isDeleted()
 +			&& !item->isSponsored()
 +			&& !item->isEphemeral()
 +			&& !item->isBurnt()
-+			&& !FiltersController::filtered(item)
-+			&& !FiltersController::pendingShadowReply(item))
++			&& !FiltersController::filtered(item))
 +			? item
 +			: nullptr;
 +	};
 +
-+	// Use the local, ordered history slice. No history requests from paint().
++	// A full in-memory slice is the fast path. A cold dialog often has
++	// just the top message. Session-only hits are provisional across gaps.
 +	constexpr auto kLookBack = 64;
 +	const auto slice = history->messages().snapshot({ last->id, kLookBack, 0 });
 +	const auto &ids = slice.messageIds;
++	auto anchored = false;
 +	for (auto i = ids.end(); i != ids.begin();) {
 +		const auto id = *--i;
-+		if (id < last->id && IsServerMsgId(id)) {
++		if (id == last->id) {
++			anchored = true;
++		} else if (id < last->id && IsServerMsgId(id)) {
 +			if (const auto item = lookup(id)) {
-+				return item;
++				return (anchored && !uncertain)
++					? item
++					: history->earlierPreview(last->id, item);
 +			}
 +		}
 +	}
-+
-+	// Recent dialog updates may exist in the session before the history
-+	// slice is loaded. Only supergroups have a per-chat ID sequence.
-+	if (history->peer->isMegagroup() && ids.size() <= 1) {
++	if (history->peer->isMegagroup()) {
 +		auto id = last->id;
 +		for (auto n = 0; n != kLookBack && id > 1; ++n) {
 +			--id;
 +			if (const auto item = lookup(id)) {
-+				return item;
++				return uncertain
++					? history->earlierPreview(last->id, item)
++					: item;
 +			}
 +		}
 +	}
-+	return nullptr;
++	return history->earlierPreview(last->id, nullptr);
 +}
  
  [[nodiscard]] bool ShowUserBotIcon(not_null<UserData*> user) {
  	return user->isBot()
-@@ -1163,8 +1220,10 @@
+@@ -435,6 +500,9 @@
+ 		TimeId date,
+ 		QRect &rectForName,
+ 		const PaintContext &context) {
++	if (!date) {
++		return;
++	}
+ 	const auto resolved = fakeRow
+ 		? fakeRow->dateText(date, context.now)
+ 		: entry->chatListTimestampText(date, context.now);
+@@ -1163,8 +1231,9 @@
  		}
  		return nullptr;
  	}();
 +	const auto previewItem = VisibleGroupPreview(history, item);
  	const auto displayDate = [&]() -> TimeId {
 -		const auto itemDate = item ? item->date() : TimeId(0);
-+		const auto dateItem = previewItem ? previewItem : item;
-+		const auto itemDate = dateItem ? dateItem->date() : TimeId(0);
++		const auto itemDate = previewItem ? previewItem->date() : TimeId(0);
  		const auto draftDate = cloudDraft ? cloudDraft->date : TimeId(0);
  		return std::max(itemDate, draftDate);
  	}();
-@@ -1251,9 +1310,26 @@
+@@ -1251,9 +1320,13 @@
  			const auto monoforum = (peer && context.st->topicsHeight)
  				? peer->monoforum()
  				: nullptr;
 -			if (!view->prepared(item, forum, monoforum)) {
 +			if (!previewItem) {
-+				// Locked chats, drafts and typing indicators take precedence.
 +				view->resetLastPaintGeometry();
-+				if (!item) {
-+					return;
-+				}
-+				p.setFont(st::dialogsTextFont);
-+				p.setPen(color);
-+				p.drawTextLeft(
-+					nameleft,
-+					texttop,
-+					availableWidth,
-+					st::dialogsTextFont->elided(
-+						u"Сообщение скрыто"_q,
-+						availableWidth));
 +				return;
 +			}
 +			if (!view->prepared(previewItem, forum, monoforum)) {
@@ -216,10 +220,28 @@ diff --git a/Telegram/SourceFiles/dialogs/ui/dialogs_layout.cpp b/Telegram/Sourc
  					forum,
  					monoforum,
  					[=] { entry->updateChatListEntry(); },
+@@ -1276,7 +1349,7 @@
+ 		[=] { entry->updateChatListEntry(); },
+ 		entry->chatListNameText(),
+ 		nullptr,
+-		item,
++		previewItem ? previewItem : item,
+ 		cloudDraft,
+ 		displayDate,
+ 		context,
 diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/history/history.cpp
 --- a/Telegram/SourceFiles/history/history.cpp
 +++ b/Telegram/SourceFiles/history/history.cpp
-@@ -90,6 +90,8 @@
+@@ -82,6 +82,8 @@
+ #include "core/application.h"
+ #include "core/core_settings.h"
+ #include "base/options.h"
++#include "base/call_delayed.h"
++#include <algorithm>
+ #include "base/unixtime.h"
+ #include "base/qt/qt_common_adapters.h"
+ #include "styles/style_dialogs.h"
+@@ -90,6 +92,8 @@
  #include "ayu/ayu_settings.h"
  #include "ayu/ayu_state.h"
  #include "ayu/features/filters/filters_cache_controller.h"
@@ -228,7 +250,7 @@ diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/his
  
  
  namespace {
-@@ -2777,7 +2779,19 @@
+@@ -2777,7 +2781,19 @@
  
  void History::addUnreadBar() {
  	if (!_unreadBarView && _firstUnreadView && unreadCount()) {
@@ -249,9 +271,11 @@ diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/his
  		_unreadBarView->createUnreadBar(tr::lng_unread_bar_some());
  	}
  }
-@@ -3266,6 +3280,9 @@
+@@ -3265,10 +3281,15 @@
+ 			&& (*_chatListMessage)->date() > item->date()) {
  			return;
  		}
++		_previousPreview.reset();
  		_chatListMessage = item;
 +		if (FiltersController::pendingShadowReply(item)) {
 +			item->resolveDependent();
@@ -259,13 +283,180 @@ diff --git a/Telegram/SourceFiles/history/history.cpp b/Telegram/SourceFiles/his
  		setChatListTimeId(item->date());
  		resolveChatListMessageGroup();
  	} else if (!_chatListMessage || *_chatListMessage) {
++		_previousPreview.reset();
+ 		_chatListMessage = nullptr;
+ 		updateChatListEntry();
+ 	}
+@@ -3353,10 +3374,131 @@
+ 		return;
+ 	}
+ 	const auto was = *_chatListMessage;
++	_previousPreview.reset();
+ 	_chatListMessage = std::nullopt;
+ 	if (const auto folder = this->folder()) {
+ 		folder->oneListMessageChanged(was, nullptr);
+ 	}
++}
++
++void History::previewDependencyResolved(MsgId id) {
++	if (_previousPreview && ranges::contains(_previousPreview->ids, id)) {
++		updateChatListEntryPostponed();
++	}
++}
++
++HistoryItem *History::earlierPreview(MsgId anchor, HistoryItem *local) {
++	const auto top = chatListMessage();
++	if (!top || top->id != anchor || anchor <= 1) {
++		return local;
++	}
++	if (!_previousPreview || _previousPreview->anchor != anchor) {
++		_previousPreview = std::make_shared<PreviousPreview>();
++		_previousPreview->anchor = anchor;
++		_previousPreview->before = anchor;
++	}
++	const auto state = _previousPreview;
++	for (const auto id : state->ids) {
++		const auto item = owner().message(peer->id, id);
++		if (item && item->history().get() == this
++			&& item->isRegular() && !item->isEmpty()
++			&& !item->isDeleted() && !item->isSponsored()
++			&& !item->isEphemeral() && !item->isBurnt()
++			&& !FiltersController::pendingShadowReply(item)) {
++			return item;
++		}
++	}
++	if (state->loading || !state->before || state->failures >= 3
++		|| state->ids.size() >= 1024) {
++		return local;
++	}
++
++	// Defer I/O until after paint. Coalesce repaints, discard old callbacks
++	// on top changes and request earlier pages only while the row is needed.
++	state->loading = true;
++	const auto weak = base::make_weak(this);
++	const auto current = [=]() -> History* {
++		const auto h = weak.get();
++		const auto last = h ? h->chatListMessage() : nullptr;
++		return (last && last->id == anchor && h->_previousPreview == state)
++			? h
++			: nullptr;
++	};
++	const auto before = state->before;
++	const auto delay = (before == anchor) ? 25 : 650;
++	base::call_delayed(delay, &session(), [=] {
++		const auto h = current();
++		if (!h) {
++			return;
++		}
++		const auto api = &h->session().api();
++		const auto from = h->peer;
++		const auto type = Data::Histories::RequestType::History;
++		h->owner().histories().sendRequest(h, type, [=](Fn<void()> finish) {
++			return api->request(MTPmessages_GetHistory(
++				from->input(),
++				MTP_int(before),
++				MTP_int(0),
++				MTP_int(0),
++				MTP_int(32),
++				MTP_int(0),
++				MTP_int(0),
++				MTP_long(0)
++			)).done([=](const MTPmessages_Messages &result) {
++				const auto done = gsl::finally([&] { finish(); });
++				const auto history = current();
++				if (!history) {
++					return;
++				}
++				history->owner().processExistingMessages(
++					from->asChannel(),
++					result);
++				if (!current()) {
++					return;
++				}
++
++				auto ids = std::vector<MsgId>();
++				result.match([](const MTPDmessages_messagesNotModified &) {
++				}, [&](const auto &data) {
++					for (const auto &message : data.vmessages().v) {
++						const auto id = IdFromMessage(message);
++						if (IsServerMsgId(id) && id < before) {
++							ids.push_back(id);
++						}
++					}
++				});
++				std::sort(ids.begin(), ids.end(), [](MsgId a, MsgId b) {
++					return a > b;
++				});
++				state->before = (!ids.empty() && ids.back() > 1)
++					? ids.back()
++					: MsgId();
++				state->ids.insert(state->ids.end(), ids.begin(), ids.end());
++				state->failures = 0;
++				state->loading = false;
++				for (const auto id : ids) {
++					const auto candidate = history->owner().message(from->id, id);
++					if (candidate && candidate->history().get() == history
++						&& FiltersController::pendingShadowReply(candidate)) {
++						candidate->resolveDependent();
++					}
++				}
++				history->updateChatListEntryPostponed();
++			}).fail([=] {
++				if (const auto history = current()) {
++					const auto retry = (++state->failures == 1) ? 15000 : 120000;
++					base::call_delayed(retry, &history->session(), [=] {
++						if (const auto active = current()) {
++							state->loading = false;
++							active->updateChatListEntryPostponed();
++						}
++					});
++				}
++				finish();
++			}).send();
++		});
++	});
++	return local;
+ }
+ 
+ void History::requestChatListMessage() {
+diff --git a/Telegram/SourceFiles/history/history.h b/Telegram/SourceFiles/history/history.h
+--- a/Telegram/SourceFiles/history/history.h
++++ b/Telegram/SourceFiles/history/history.h
+@@ -386,6 +386,8 @@
+ 	void applyCloudDraft(MsgId topicRootId, PeerId monoforumPeerId);
+ 	void draftSavedToCloud(MsgId topicRootId, PeerId monoforumPeerId);
+ 	void requestChatListMessage();
++	[[nodiscard]] HistoryItem *earlierPreview(MsgId anchor, HistoryItem *local);
++	void previewDependencyResolved(MsgId id);
+ 
+ 	[[nodiscard]] const Data::ForwardDraft &forwardDraft(
+ 		MsgId topicRootId,
+@@ -703,6 +705,17 @@
+ 	// be a migrate message, but _chatListMessage should be the one before.
+ 	std::optional<HistoryItem*> _chatListMessage;
+ 
++	// Only allocate a lookup for a filtered group visible in the dialog list.
++	// Keep identifiers, never pointers into the session's message cache.
++	struct PreviousPreview {
++		MsgId anchor;
++		MsgId before;
++		std::vector<MsgId> ids;
++		bool loading = false;
++		int failures = 0;
++	};
++	std::shared_ptr<PreviousPreview> _previousPreview;
++
+ 	QString _chatListNameSortKey;
+ 
+ 	// A pointer to the block that is currently being built.
 diff --git a/Telegram/SourceFiles/history/history_item.cpp b/Telegram/SourceFiles/history/history_item.cpp
 --- a/Telegram/SourceFiles/history/history_item.cpp
 +++ b/Telegram/SourceFiles/history/history_item.cpp
-@@ -1154,6 +1154,10 @@
+@@ -1154,6 +1154,11 @@
  		const auto documentId = reply->replyToDocumentId;
  		const auto webpageId = reply->replyToWebPageId;
  		reply->updateData(this, true);
++		_history->previewDependencyResolved(id);
 +		if (_history->chatListMessage() == this
 +			&& !AyuSettings::getInstance().shadowBanIds().empty()) {
 +			invalidateChatListEntry();
